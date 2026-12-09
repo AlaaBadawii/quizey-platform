@@ -1,16 +1,12 @@
 # Quizey
 
-**A backend-heavy assessment & training platform — built to scale from "an exam can be taken and graded" toward a continuous, measurable learning loop.**
+Quizey is an assessment backend for teachers and students. A teacher can draw questions from a personal bank, publish a timed exam, grade a mix of objective answers and essays, and see which questions need another lesson. A student can find available exams, resume the paper they started and review their results under the teacher’s feedback policy.
 
-Exams are the mechanism. Continuous, measurable learning improvement is the product.
-
----
+**Current implementation.** Python and Flask serve the assessment API. MySQL holds versioned exams, attempt papers and grades. Redis manages session revocation. The core assessment stages are complete through student review. Platform services are in progress, and the web client and educational AI are planned.
 
 ## About this repository
 
-This is the **public project page** for Quizey. The source code lives in a private repository; this repository intentionally contains only this README. It documents the product vision, the architecture actually implemented, the engineering decisions behind it, and the current status — nothing more and nothing less.
-
----
+Quizey’s source code is private. This README documents the product, its implemented architecture, the evidence behind its engineering claims and the work ahead.
 
 ## Table of contents
 
@@ -31,71 +27,74 @@ This is the **public project page** for Quizey. The source code lives in a priva
 - [Key engineering decisions](#key-engineering-decisions)
 - [Current status and roadmap](#current-status-and-roadmap)
 
----
-
 ## Product vision
 
-Quizey is designed around three users with three different goals:
+The first users are individual teachers and students. A teacher can conduct a single exam or use its results to plan another lesson. A student can take a teacher’s assessment today. The independent study workflow, where the learner starts with their own materials and chooses what to practise next, is planned.
 
-| User | Who they are | Their actual goal |
-|------|--------------|-------------------|
-| **Creator** | Teacher, trainer, coach | Understand what learners know — not "create an exam" |
-| **Learner** | Student, trainee, candidate | Know what to study next — not "get a high score" |
-| **Organization** | School, company, training program | Understand group performance, not one individual |
+| Persona | Question Quizey aims to answer | Scope |
+| --- | --- | --- |
+| Teacher, trainer or coach | Which questions exposed a gap, and which answers still need my judgment? | Authoring, evaluation and class-level results are implemented in the API. |
+| Student or trainee | What did I understand, and what should I practise next? | Attempts, history and policy-controlled review exist. Personalized practice and progress measurement are planned. |
+| School or training organization | How is a group progressing over time? | A longer-term audience. Current reporting is scoped to a teacher’s assessments. |
 
-Every assessment feeds a single loop:
+**Assess → Understand → Improve → Measure Again → Repeat**
 
-```
-Assess → Understand → Improve → Measure Again → Repeat
-```
-
-The assessment changes by context (school exam, coding interview, medical training, language learning); the loop stays the same. Quizey's job is to be the infrastructure for that loop, regardless of domain.
-
-The long-term vision is **AI-first**: AI assists assessment authoring, grading with a human in the loop, and personalized recommendations. That direction shapes the architecture today, but it is deliberately **not built yet** — the current phase exists to make the underlying assessment engine and data trustworthy first. The rationale is explicit in the project plan: *AI without clean underlying data just hallucinates confidently.* (See [AI-first direction](#ai-first-direction).)
-
-Product principles that drive engineering decisions:
-
-1. **Every feature must improve learning** — it must trace back to Creator, Learner, or Organization value.
-2. **Scores are not enough** — every score must produce actionable feedback.
-3. **Every assessment creates data** — data creates insight; insight improves learning.
-4. **AI never replaces the teacher** — every AI-assisted decision keeps a human in the loop until proven trustworthy.
-5. **Every AI decision must be explainable** — never "the AI says so."
-
----
+The product goal is for scores to lead to useful feedback and for a later assessment to show whether learning improved. Exam records and teacher analytics support the first steps of that loop. Demonstrating learning improvement will require a defined measure and pilot evidence. Future AI suggestions should cite the material or rubric behind them, respect the teacher’s or learner’s authority and be evaluated before they influence consequential decisions.
 
 ## What Quizey provides today
 
-Quizey is a backend REST API. There is no frontend yet; the API is the product surface.
+Teachers and students interact through a REST API. The following capabilities are implemented in the backend.
 
 ### Authentication & authorization
+
 - Registration with role (`student` / `teacher`), email + password validation, password hashing.
-- JWT access + refresh token pair; token refresh and logout (refresh-token blacklisting).
-- Role-based access control enforced at the route layer, with the **database as the single source of truth** for a user's role (no JWT role claims).
+- Login issues JWT access and refresh tokens for a session. Refresh preserves that session’s identity and lifetime boundary. Logging out revokes the session, including tokens issued earlier in that login.
+- Redis stores expiring revocation records. Independently established logins have separate session identities. Protected requests fail closed when revocation status cannot be checked.
+- The API resolves the user’s current role from the database. Teacher and student routes apply role gates where required, and services check ownership for resources such as exams, attempts and evaluations.
 
 ### Exam & content management
+
 - Exam creation, editing, listing, and retrieval with ownership enforcement (teachers manage only their exams).
 - Question types: **multiple choice**, **true/false**, **multi-select**, **essay**, **matching**, **ordering**, **coding**, and **file upload** (file submission/storage deferred to infrastructure work).
 - Publish validation per question type (option counts, correct-answer counts, rubric presence for manual-review questions).
 - Scheduling windows, archiving, duplication, template cloning, version comparison, and rollback.
-- **Version families via copy-on-write**: published exams are immutable; editing one creates a new draft version. Only one version per family is published at a time. Question options and full grading configuration — including rubrics — are deep-copied onto the new version.
+- **Version families via copy-on-write**: published exams are immutable; editing one creates a new draft version. Publishing a version that goes live supersedes the live sibling. A future-dated replacement is refused if it would displace a currently live version. Question options and full grading configuration — including rubrics — are deep-copied onto the new version.
 - Question **soft-delete** (`deleted_at`) when student answers *or* an attempt paper reference the question, so grading and audit trails stay intact; hard delete when ungraded and unreferenced.
 - Question locking on publish (`locked_at`) — no edits after publication.
 
 ### Question bank
-- A reusable, teacher-owned question library with categories, tags, topics, difficulty levels, and Bloom's taxonomy levels, plus search and filtering.
+
+- Teachers maintain their own reusable question libraries with categories, tags, topics, difficulty levels, and Bloom's taxonomy levels, plus search and filtering.
 - **Copy-on-attach semantics**: attaching bank content to an exam deep-copies it into an exam-local snapshot, so later bank edits can never mutate delivered exams, attempts, or grades.
-- **Bounded CSV import** for MCQ-family and essay questions, with per-row validation reporting: valid rows commit, invalid rows are reported with line numbers, nothing fails silently.
+- **Bounded CSV import.** Files can contain up to 500 data rows and 5 MB. Each row uses the same validation as individual authoring. Valid rows commit independently, and the response identifies invalid rows by line number.
+
+### Question formats
+
+| Format | Student response and grading | Implementation boundary |
+| --- | --- | --- |
+| Multiple choice | Select one option. Automatic scoring checks its identity. | Option order can change without changing correctness. |
+| True/false | Select one of two options. Automatic scoring checks the selected answer. | Publication validates the options and correct-answer count. |
+| Multi-select | Select a set of options. Automatic scoring supports partial credit. | The exam controls the deduction for wrong selections. |
+| Essay | Submit text for a teacher to evaluate against rubric criteria. | An answered essay remains pending until graded. |
+| Matching | Pair items with targets. Correct pairs earn proportional credit. | Invalid targets and reused targets are rejected. |
+| Ordering | Submit an ordered sequence of items. | Automatic scoring requires the exact order. |
+| Coding | Submit code in an allowed language. Teachers can provide instructions and starter code. | A teacher evaluates the response. There is no code-execution grader. |
+| File upload | The authoring model recognizes the type and validates its configuration. | Binary answer submission and storage are deferred. |
+
+CSV import currently accepts multiple choice, true/false, multi-select and essay rows. The interactive authoring API supports the wider type model.
 
 ### Assessment delivery
+
 - **Attempt lifecycle**: start/resume, pause/resume, submit, lazy expiry, results.
 - Attempts are **family-aware** — a student resumes the in-progress attempt anywhere in the exam's version family and new attempts target the newest published version.
 - **Frozen attempt paper**: the question set *and* its order are selected and persisted exactly once, atomically with the attempt row at start. The paper is the source of truth for answer validation and grading; resume never recomputes or re-shuffles it. (Attempts created before this mechanism existed derive their paper from the exam version.)
 - Configurable exam rules, enforced at start: `max_attempts` (across the whole version family), an availability window (`available_from` / `available_until`), and an optional `access_code`.
 - **Seeded shuffle and question pools**: per-exam `shuffle_questions`, `shuffle_options`, and `pool_size` (draw a random subset of the question list). Selection and order are seeded per attempt, so a given attempt always resolves to the same paper; option order is a deterministic delivery-time permutation, and answers are graded by option identity — never by displayed position.
 - Timing model: per-attempt active-time limit (`duration_minutes`, or untimed), an absolute wall-clock `deadline_at`, and per-exam pause policy (`allow_pausing`). Attempt telemetry records what actually happened (`started_at`, real `submitted_at`, paused time), separate from the configured rules.
-- **Lazy expiration**: an attempt that runs out of active time or passes its wall-clock deadline is auto-finalized and graded on the next read/write. No background scheduler is required.
+- **Lazy expiration**: an attempt that runs out of active time or passes its wall-clock deadline is auto-finalized and evaluated for grading on the next applicable attempt interaction. No background scheduler is required.
 
 ### Grading
+
 - **Auto-grading** for multiple choice, true/false (all-or-nothing), matching (partial credit), and ordering (exact match).
 - **Multi-select partial credit** with an exam-level numeric wrong-selection penalty.
 - **Weighted questions** (`weight`) and **bonus questions** (`is_bonus`) with a defined, tested order of operations.
@@ -104,33 +103,32 @@ Quizey is a backend REST API. There is no frontend yet; the API is the product s
 - **Pass/fail verdicts**: an optional per-exam `passing_score` produces a pass/fail verdict that is persisted durably on the attempt record alongside the score.
 
 ### Integrity
-- An **append-only audit log** (ORM guards + database triggers) recording key auth, publishing, versioning, grading, and submission events.
-- **Exactly-once semantics** on mutating endpoints via an idempotency layer with a 24-hour retention window.
-- All-or-nothing transactions via a nestable `atomic()` context manager.
 
----
+- An **append-only audit log** (ORM guards + database triggers) recording key auth, publishing, versioning, grading, and submission events.
+- Selected writes support keyed retries with 24-hour response retention. See [Reliability engineering](#reliability-engineering) for the concurrency boundary.
+- All-or-nothing transactions via a nestable `atomic()` context manager.
 
 ## Backend architecture
 
-Quizey is a **Flask modular monolith** following a strict layering rule:
+Quizey is a **Flask modular monolith** following a layered application design:
 
 ```
 Route → Service → Model → Database
 ```
 
-Routes are thin: they parse input, enforce role gates, delegate to services, and return responses. Services contain all business logic and validation. Models define the schema. A grading **coordinator + strategy registry** provides a plugin-like extension point for question types; a shared batch-rescoring module lets teacher analytics and grade export reuse the exact same scoring functions.
+Routes parse input, apply access checks, call services and return responses. Services coordinate domain rules and validation. Models define the schema and enforce shared constraints. A grading **coordinator + strategy registry** provides a plugin-like extension point for question types; a shared batch-rescoring module lets teacher analytics and grade export reuse the exact same scoring functions.
 
 ```
 app/
 ├── auth/          # Blueprint: register, login, refresh, logout, profile
-├── exams/         # Blueprint: exam/question/option CRUD, publish, versioning,
+├── exams/         # Blueprint: exam, question and option management, publish, versioning,
 │                  #   teacher results/analytics/export, student discovery
 ├── attempts/      # Blueprint: attempt lifecycle routes + student history
 ├── grading/       # Blueprint + grading coordinator + question-type strategies
 ├── question_bank/ # Blueprint: bank CRUD + CSV import routes
 ├── models/        # SQLAlchemy models (see Domain model)
 ├── services/      # Business logic: one module per domain above
-├── extensions/    # Flask extension instances (db, jwt, migrate)
+├── extensions/    # Flask extension instances (database, JWT, Redis, migrations)
 ├── config/        # Environment-based configuration (development / testing / production)
 └── utils/         # Cross-cutting: RBAC, idempotency, transactions, response helpers
 ```
@@ -138,72 +136,44 @@ app/
 ### Architecture overview
 
 ```mermaid
-flowchart TB
-    Client[REST clients] --> BP
-
-    subgraph Flask["Flask application (factory + blueprints)"]
-        BP[Blueprints: auth · exams · attempts · grading · question-bank]
-        BP --> SVC
-        subgraph SVC["Service layer (business logic)"]
-            AU[auth_service]
-            EX[exam_service · question_service · option_service]
-            AT[attempt_service]
-            MG[manual_grading_service]
-            BK[question-bank + import services]
-            TR[teacher results · analytics · export]
-            AD[audit_service]
-        end
-        subgraph GRAD["Grading engine"]
-            CO[grading coordinator]
-            ST[Strategies: mc · tf · multi-select · matching · ordering]
-            CTX[GradingContext — batch-loaded lookups]
-        end
-        subgraph XC["Cross-cutting"]
-            RBAC[RBAC role gates]
-            IDEM[Idempotency layer]
-            TX[atomic transactions]
-            SM[State machine]
-        end
-    end
-
-    SVC --> GRAD
-    SVC --> DB[(MySQL · SQLite in tests)]
-    XC --> SVC
+flowchart TD
+    API["Flask API"] --> Auth["Authentication and role checks"]
+    Auth --> Redis["Redis session revocation"]
+    API --> Services["Authoring, attempts and grading services"]
+    Services --> Scoring["Question strategies and scoring rules"]
+    API --> Reports["Results, analytics and CSV export"]
+    Reports --> Scoring
+    Services --> DB["MySQL assessment records"]
+    Reports --> DB
 ```
+
+The diagram shows the runtime dependencies. The application factory wires database, JWT, Redis and migration extensions for the selected environment. Role gates and idempotency checks wrap the relevant routes. The transaction boundary lives with the service operation, and models enforce constraints shared across service paths.
 
 Key structural properties:
 
 - **Application factory** (`create_app`) with environment-driven configuration and a `/health` endpoint.
 - **Blueprints per domain**, each registered under `/api/v1/...`.
-- **No business logic in routes** — services are the only place domain rules live, and they are unit-tested independently of HTTP.
-- **A grading engine with two layers**: a coordinator that owns scoring rules and a registry of per-question-type strategies. Strategies are **N+1-free by design** — the coordinator batch-loads every lookup a strategy might need into a `GradingContext`, and strategies never issue database queries. Teacher analytics and grade export reuse these same scoring functions through a shared batch module, so reported numbers cannot drift from grading.
+- **Service boundaries.** Routes parse requests and dispatch to domain services. Publishing, attempt selection, grading and reporting can be tested independently of HTTP.
+- **Shared scoring inputs.** The coordinator batch-loads option and selection data into a grading context. Question strategies consume that context without querying once per question. Analytics and CSV export reuse the scoring functions through a shared batch module.
 - **Teacher and student visibility are explicitly separated** — teacher inspection and student result paths share domain logic but never share an authorization boundary. Per-exam review policies build on this separation.
 - **Cross-cutting concerns are utilities, not layers**: RBAC decorators, an idempotency decorator, a nestable transaction context manager, and a reusable state-machine mixin.
 
----
-
 ## Domain model
 
-16 tables, versioned through Alembic migrations.
+The current model declares 15 application tables. Alembic tracks their evolution. Session revocation resides in Redis.
 
-```
-users ──< exams ──< questions ──< options
-  │         │  ^        │
-  │         │  └─ root_exam_id (self-referential → version family)
-  │         │
-  │         └──< attempts (state machine) ──< answers ──< answer_options (multi-select)
-  │                  │  │                        │
-  │                  │  └──< attempt_questions   ├──< answer_evaluations ──< evaluation_criterion_scores
-  │                  │       (frozen paper)      │
-  │                  │                           └──< grade_overrides (append-only correction trail)
-  │                  │
-  │                  └── (timing telemetry: started_at, submitted_at, paused_at, total_paused_seconds)
-  │
-  ├──< idempotency_keys
-  ├──< audit_logs (immutable)
-  └──< token_blocklist
+```text
+User (teacher) → Exam version → Question → Option
+                     │             └→ Rubric → Rubric criterion
+                     └→ Other versions in the same exam family
 
-questions ──< rubrics ──< rubric_criteria      (grading contract for a question)
+User (student) → Attempt → Ordered paper entries → Questions on the version
+                     └→ Answer → Selected options
+                            ├→ Evaluation → Criterion scores and rubric snapshots
+                            └→ Grade corrections
+
+Users and domain actions → Audit entries
+Retry-sensitive requests → Idempotency records
 ```
 
 | Table | Purpose |
@@ -221,21 +191,20 @@ questions ──< rubrics ──< rubric_criteria      (grading contract for a q
 | `rubric_criteria` | Evaluation axes with `label`, `max_points` (fractional), `position` |
 | `answer_evaluations` | Durable per-answer grading result (grader-agnostic `mechanism`); `pending` vs `graded` |
 | `evaluation_criterion_scores` | Per-criterion awarded points + snapshots of the criterion definition |
-| `idempotency_keys` | Enforces exactly-once semantics with a 24h TTL |
+| `idempotency_keys` | Tracks in-progress and completed requests by user, operation and client key, with a replay window. |
 | `audit_logs` | Immutable, append-only record of sensitive actions |
-| `token_blocklist` | Revoked refresh-token `jti` values |
 
 ### Notable design properties
 
 - **Version families via `root_exam_id`** (self-referential foreign key). A family is the root plus every exam whose `root_exam_id` points at it. Attempt limits are enforced across the family; in-progress attempts stay frozen to the version they started.
 - **Copy-on-write versioning.** Published exams are immutable. Editing one deep-copies questions, options (including correctness), and grading configuration (weight, bonus flag, manual-review flag, and rubric + criteria) into a new draft version. The old version remains live and gradable while the new draft is edited. Rollback restores content into a new version; versions can be listed and compared.
 - **An attempt's paper is frozen at start.** Question selection, pools, and shuffle are computed exactly once — inside the transaction that creates the attempt — and persisted as that attempt's paper. A new exam version gets a fresh paper for *new* attempts; an in-progress attempt keeps the paper it started with.
-- **Grading results are snapshotted, not recomputed.** `evaluation_criterion_scores` stores the criterion label / max points / position at grade time, so a grade remains historically reproducible even if the rubric later evolves. Rubrics themselves ride on exam versioning (published content is immutable).
-- **Pending is not zero.** A manual answer awaiting review has `total_awarded = NULL` and is never presented as a numeric score. An attempt stays `SUBMITTED` until every manual evaluation is graded. A student is never shown a wrong intermediate score.
+- **Rubric evidence survives changes.** Criterion scores retain the label, maximum and position used for the evaluation. Reports can recompute objective awards from the attempt’s paper and shared scoring rules.
+- **Pending is not zero.** A manual answer awaiting review has `total_awarded = NULL` and is never presented as a numeric score. An attempt stays `SUBMITTED` until every manual evaluation is graded. The attempt has no final verdict while that work is pending.
 - **Soft delete only where audit matters.** Questions with student answers (or frozen-paper references) are soft-deleted; ungraded questions are hard-deleted. Exams have no soft-delete column — archiving is a lifecycle state.
 - **Review policy is version config.** Each exam version carries its own `review_policy`; copies inherit it, and a historical attempt is always read against the policy of the version it was taken on.
 
----
+For example, a teacher may correct a bank question after the first class has taken the exam. Attaching the revised item to a new draft changes what the next class sees. The first class’s submissions still refer to the questions and options they received. A rollback likewise produces a new draft without changing those records.
 
 ## Assessment lifecycle
 
@@ -257,10 +226,12 @@ Lifecycle rules worth calling out:
 
 - **Resume resumes the same paper.** The question set and its order are persisted at start, so a returning student is always handed exactly the paper they began — regardless of exam edits or rule changes since.
 - **Resume over restart.** A student with an `in_progress` or `paused` attempt anywhere in the family resumes it (after an expiry check) rather than starting a new one. Availability-window and access-code gates apply only to *new* starts — a frozen attempt is exempt.
-- **Lazy expiry, no scheduler.** On any read/write, an attempt whose active time is exhausted or whose wall-clock deadline has passed is atomically finalized (`submitted_at = now`) and graded in the same transaction. An expired attempt can never be resurrected.
+- **Lazy expiry, no scheduler.** When an attempt interaction detects that active time or the wall-clock deadline has expired, it records the actual submission time and runs grading in the same transaction. An answered manual item can still require teacher review.
 - **Pause stops the active clock, not the wall clock.** `total_paused_seconds` accumulates paused intervals; a configured `deadline_at` keeps advancing while paused.
-- **Double submission is provably impossible.** Submission requires the `in_progress` status, is re-checked inside the transaction, and the route is idempotent — a retried request cannot double-grade, and a second submit after grading returns 409.
 - **Manual review blocks finalization.** Grading a submitted attempt with any pending manual answer keeps it `SUBMITTED`; the final pending manual evaluation transitions it to `GRADED`.
+- **Submission retries.** The service rechecks the attempt state inside its transaction. A completed retry with the same key can replay the original success. A competing in-flight request can receive a conflict.
+
+Published versions can be archived, allowing existing attempts to finish. A draft can enter review before publication. Restoring archived content starts a new draft in the family.
 
 ### Timing model
 
@@ -273,8 +244,6 @@ Assessment configuration lives on the exam; attempt telemetry lives on the attem
 
 Effective remaining time is the smaller of active-duration remaining and wall-clock remaining; `NULL` for a fully untimed attempt; `0` once expired.
 
----
-
 ## Grading engine
 
 Grading is split into two responsibilities:
@@ -286,8 +255,8 @@ Grading is split into two responsibilities:
 
 ```
 raw performance
-  → base / partial score        (all-or-nothing, or multi-select partial credit)
-  → multi-select penalty        (exam-level, floored at 0, multi-select only)
+  → base award from exact correctness or a partial-credit fraction
+    (multi-select applies the wrong-selection deduction inside that fraction)
   → weight multiplier           (effective = base × weight)
   → bonus constraint            (contribution clamped ≥ 0)
   → exam aggregation
@@ -299,12 +268,14 @@ raw performance
 |---------|----------|
 | **Multiple choice / true/false** | All-or-nothing: `points` if correct, else `0`. |
 | **Multi-select partial credit** | `fraction = max(0, selected_correct − selected_wrong × penalty) / total_correct`, clamped to `[0, 1]`; awarded as `points × fraction`. The penalty is an **exam-level numeric policy** (`multi_select_penalty`, default `0.0` = no deduction). A `0` penalty is valid and triggers an advisory warning, never a rejection. |
-| **Matching** | Automatic grading with partial credit (`correct_pairs / total_pairs`); target reuse disabled, unanswered pairs score zero. |
+| **Matching** | Automatic grading with partial credit (`correct_pairs / total_pairs`); a submitted mapping must cover each item and use each target once. An unanswered question earns zero. |
 | **Ordering** | Automatic grading, exact match only. |
 | **Weighted questions** | `effective_points = points × weight` (weight > 0, default `1.0`); applies to normal and bonus questions. |
 | **Bonus questions** | Excluded from the normal denominator; earned points are *added* to the score; a bonus can never reduce a score (contribution clamped ≥ 0). Percentage is intentionally **not capped at 100** — a perfect normal score plus earned bonus can exceed 100%. |
 | **Manual grading (essay, coding)** | Open-ended answers are graded against a rubric. Rubric scores are normalized onto the question's points (`rubric_fraction = total_awarded / Σ max_points`), then weight/bonus rules apply unchanged. |
 | **Per-answer evaluation** | One durable `AnswerEvaluation` per answer (`answer_id` UNIQUE), grader-agnostic via a `mechanism` field (`manual` today; `ai` reserved). Criterion scores are snapshotted for historical reproducibility. |
+
+For example, a teacher awards 6 out of 8 rubric points on a 10-point essay. That earns 7.5 points before weighting. At a weight of 2, the essay contributes 15 points against 20 available. If a teacher later corrects the grade, the evaluation, correction history and recalculated attempt are written together.
 
 ### Manual grading flow
 
@@ -320,127 +291,119 @@ Unanswered manual questions score `0` (never "pending"). Rubric regrades update 
 
 ## Teacher insight
 
-After publication, teachers get a complete read/analysis/egress layer over the assessment data — version-pinned throughout:
+A teacher can move from a class-level result to the exact paper behind one student’s score.
 
 - **Result inspection.** List attempts for an owned exam version and read one complete historical attempt result, with standard ownership checks. Reads follow the attempt's frozen paper (soft-deleted snapshots included), so later versions, rollbacks, and bank edits never move history.
 - **Live analytics.** Per-exam aggregates (totals, completed/pending counts, average score, pass rate, score distribution) plus per-question performance (average awarded vs. available points), computed live in SQL with batched rescoring — `scope=version` by default, `scope=family` only on explicit request. Pending manual work is counted but never averaged. No caching, no background jobs.
-- **Streamed grade export.** A generator-based CSV download rendering the analytics layer's numbers through the same scoring implementation — never a second scoring system.
+- **Streamed grade export.** The export streams one row per attempt. Pending work remains visible, with final score fields left empty. Export and analytics use the same batched scoring functions.
 - **Teacher/student visibility is explicitly separated**: shared domain logic, but teacher reads and student reads never share an authorization boundary. Exam review policies build on this separation.
 
 ---
 
 ## Student experience
 
-Students go from discovery to graded, reviewable result with nothing out-of-band:
+The student API covers discovery, participation and individual review.
 
-- **Exam discovery.** A student-only listing of every published exam with honest window state (`upcoming` / `open` / `closed`, same predicates as the start gate) and access-code presence as a boolean. Codes, questions, and teacher internals never leave the server.
-- **Attempt history.** A student-only, cross-exam union of the student's attempts — each keeping its exact historical exam/version identity — with a status summary and a database-level bounded limit.
-- **Review-gated results.** Each exam carries a `review_policy` (`always` / `after_close` / `never`, default `always`): answer-key feedback (correctness, selections, submitted payloads, rubric detail — across all eight question types) is withheld until the policy allows, while the **score always stays visible**. Historical attempts read their own version's policy, so later edits can never rewrite the past.
-
----
+- **Exam discovery.** A student-only listing of every published exam with its current window state (`upcoming` / `open` / `closed`, same predicates as the start gate) and access-code presence as a boolean. The discovery response omits the access code, questions and teacher-only details.
+- **Attempt history.** A student can retrieve attempts across exams with a status summary and a bounded result limit. Each entry retains the historical exam version.
+- **Review-gated results.** Each exam carries a `review_policy` (`always` / `after_close` / `never`, default `always`): answer-key feedback (correctness, selections, submitted payloads, rubric detail for supported answer formats) is withheld until the policy allows, while the **finalized score stays visible**. Historical attempts read their own version's policy, so later edits can never rewrite the past.
 
 ## Reliability engineering
 
-Beyond CRUD, the project invests in correctness and auditability:
+**Retries and concurrency.** Answer submission, attempt submission, rubric grading and grade correction accept a client idempotency key. A unique database constraint scopes the key to a user and operation. A completed request can replay its response for 24 hours. An overlapping request can receive a conflict while the first is in progress. A cleanup command expires old records and clears stale reservations.
 
-- **Idempotency.** The `@idempotent` decorator (client-supplied `Idempotency-Key` header) gives exactly-once semantics for answer submission, attempt submission, and manual grading. A unique (user, key, endpoint) constraint means concurrent retries resolve to a single winner; responses are replayed from storage for 24h; stale in-progress locks are cleaned by a CLI command.
-- **Atomic transactions.** The `atomic()` context manager is nestable — only the outermost call commits/rolls back — so multi-step operations (e.g., submit + grade + audit) commit or fail as a unit.
+The concurrency test sends ten submissions with the same key from separate clients. More than one client can receive a success through replay. The assertion that matters for a gradebook is the stored outcome: one graded attempt, one completed request record and one submission audit entry. This is evidence for that retry scenario on a shared test database.
+
+- **Atomic transactions.** The `atomic()` context manager is nestable — only the outermost call commits/rolls back — so multi-step operations (e.g., submit + grade + audit) commit or roll back together.
 - **State-machine enforcement.** Illegal status transitions raise at the ORM level, not just at the service layer.
-- **Immutable audit log.** `audit_logs` rows cannot be updated or deleted: SQLAlchemy `before_update`/`before_delete` listeners raise, and database triggers reject even raw-SQL writes. Wired for auth (login/logout), publishing, versioning, attempt submission, manual grading, and grade corrections.
-- **Batch-loaded grading.** The coordinator loads options and selections in a fixed number of queries; strategies never cause N+1 queries.
-- **Ownership + role checks.** Every mutating route enforces exam ownership *and* role (teacher for authoring/grading, student for attempts); read paths enforce the same ownership conventions.
-
----
+- **Immutable audit log.** `audit_logs` rows cannot be updated or deleted: SQLAlchemy `before_update`/`before_delete` listeners raise, and database triggers reject even raw-SQL writes. Used for auth (login/logout), publishing, versioning, attempt submission, manual grading, and grade corrections.
+- **Batch-loaded grading.** The coordinator loads options and selections in batches. A strategy can assess a question from those inputs without issuing its own option query.
+- **Authorization.** Role gates check eligibility for teacher and student operations. Ownership checks restrict grading and analytics to the teacher’s own exams, and student result reads to their own attempts.
 
 ## API surface
 
-All endpoints live under a versioned prefix (`/api/v1/...`). At a glance, the surface covers:
+Assessment endpoints use the `/api/v1` prefix. The process liveness check is `GET /health`. The paths below are relative to the API prefix. Braces stand for resource IDs.
 
-| Area | What it exposes |
-|------|-----------------|
-| **Auth** | Registration (student/teacher), login → JWT pair, token refresh, logout (revocation), current-user profile |
-| **Exams & content** | Exam CRUD and publishing with per-question-type validation; scheduling windows and archiving; question and option management; explicit version creation, version listing, version comparison, rollback, duplication, template cloning; per-exam assessment-rule read/update (copy-on-write on published exams) |
-| **Question bank** | Bank CRUD with taxonomy and search/filter; attach-to-exam as snapshots; bounded CSV import with per-row reporting |
-| **Teacher reads** | Version-pinned attempt list and single-result inspection; live analytics (`version`/`family` scope); streamed grade CSV export |
-| **Student reads** | Published-exam discovery; cross-exam attempt history; review-gated results |
-| **Attempts** | Start (or resume), frozen question-paper delivery, per-question answering, pause/resume, submit, attempt detail, graded result with per-question feedback |
-| **Grading** | Teacher-facing manual-grading queue and rubric-score grading; grade corrections with an append-only history per answer |
-| **Health** | Liveness check |
+| Domain | Operations | Behavior |
+| --- | --- | --- |
+| Accounts | `POST /auth/register`, `POST /auth/login`, `GET /auth/me` | Create a teacher or student account, obtain a token pair, or inspect the current profile. |
+| Sessions | `POST /auth/refresh`, `POST /auth/logout` | Refresh within a login session or revoke it. |
+| Exam authoring | `GET /exams`, `POST /exams`, `GET /exams/{id}`, `PUT /exams/{id}` | List, create, inspect or revise an exam. |
+| Release and availability | `POST /exams/{id}/publish`, `POST /exams/{id}/schedule`, `POST /exams/{id}/archive` | Validate content, manage a publication window or retire a version. |
+| Version history | `POST /exams/{id}/version`, `GET /exams/{id}/versions`, `GET /exams/compare`, `GET /exams/{id}/activity` | Create a draft, inspect its family and compare content and activity. |
+| Restore and reuse | `POST /exams/{id}/rollback-to/{target}`, `POST /exams/{id}/duplicate`, `POST /exams/{id}/clone-from-template` | Restore content within a family or make an independent exam. |
+| Rules | `GET /exams/{id}/rules`, `PUT /exams/{id}/rules` | Read or change delivery and scoring rules. Changes to published content create a draft. |
+| Exam questions | `POST /exams/{id}/questions`, `PUT /exams/{id}/questions/{question}`, `DELETE /exams/{id}/questions/{question}` | Manage exam-local items with publication and historical-reference checks. |
+| Options | `POST /questions/{id}/options`, `PUT /questions/{id}/options/{option}` | Author and update answer choices. |
+| Question bank | `GET /question-bank`, `POST /question-bank`, `GET /question-bank/{id}`, `PUT /question-bank/{id}`, `DELETE /question-bank/{id}` | Search, inspect and manage the teacher’s reusable library. |
+| Bank import and attachment | `POST /question-bank/import`, `POST /exams/{id}/questions/from-bank/{item}` | Import CSV rows or copy a bank item onto an exam. |
+| Discovery and history | `GET /exams/available`, `GET /attempts/history`, `GET /exams/{id}/attempts` | Discover exams and review personal attempts across exams or within one exam family. |
+| Attempt delivery | `POST /exams/{id}/attempts`, `GET /attempts/{id}`, `GET /attempts/{id}/questions` | Start or resume, inspect timing and retrieve the paper. |
+| Participation | `POST /attempts/{id}/pause`, `POST /attempts/{id}/resume`, `POST /attempts/{id}/answers`, `POST /attempts/{id}/submit` | Manage active time, answer questions and submit for grading. |
+| Student result | `GET /attempts/{id}/result` | Retrieve the student’s result under the historical version’s review policy. |
+| Teacher inspection | `GET /exams/{id}/results`, `GET /exams/{id}/results/{attempt}` | List attempts for a version or inspect one learner’s paper and result. |
+| Reporting | `GET /exams/{id}/analytics`, `GET /exams/{id}/export/grades.csv` | Analyze performance and stream grades for a version or family. |
+| Manual evaluation | `GET /grading/exams/{id}/grading-queue`, `POST /grading/answers/{id}/grade` | Find pending evaluations and record criterion-level awards. |
+| Corrections | `PUT /grading/answers/{id}/grade`, `GET /grading/answers/{id}/grade-history` | Correct a graded answer and inspect its history. |
 
----
+The authenticated student index at `GET /attempts/` identifies the attempts API. Personal attempt history is available at `GET /attempts/history`.
 
 ## Testing and engineering quality
 
-The test suite is the project's primary quality gate, run as part of every milestone — **1116 tests passing, 0 errors** (+181 subtests), verified against real MySQL 8.0.46 (SQLite suite plus the MySQL-only migration module executing inside the run).
+Most application tests build a fresh SQLite database from the models. Route tests exercise authorization and response visibility, service tests cover domain rules, and concurrency tests share a temporary database across clients. A separate MySQL suite runs Alembic migrations against a scratch schema, including database-specific behavior that model-created SQLite tables cannot verify.
 
-- **Organization:**
-  - `tests/factories/` — factory functions for users, exams, questions, options, attempts, answers.
-  - `tests/scenarios/` — reusable end-to-end scenario builders (full exam-taking flow).
-  - `tests/concurrency.py` — a `threading.Barrier`-based harness that fires the same call simultaneously and asserts exactly-one-winner outcomes (e.g., 10 concurrent submits → exactly 1 graded).
-  - `tests/base.py` — shared `BaseTestCase` wiring the app factory, in-memory DB, and teardown.
-- **Major coverage areas** (verified collection counts per area):
+| Run | Result | What it covers |
+| --- | --- | --- |
+| Student workflow milestone | 1,116 passed | 1,097 application tests plus 19 migration tests on scratch MySQL 8.0.46. The milestone also recorded 181 subtests. |
+| Post-Redis regression | 1,151 passed, plus 164 subtests | Historical application run with the MySQL migration module explicitly excluded. |
+| Focused showcase verification | 77 passed, plus 29 subtests | State transitions, multi-select grading, teacher analytics and concurrent submission with disposable SQLite and Redis. |
 
-| Area | What it pins down |
-|------|-------------------|
-| **Auth** (34) | Registration validation, login, refresh, logout/blacklist, profile |
-| **RBAC** (20) | Role gates at decorator and route level, cross-role refusals |
-| **Attempt lifecycle incl. history** (121) | Start/resume, pause/resume, lazy expiry, double-submit protection, frozen papers, cross-exam history, review gating |
-| **Grading** (117) | Multi-select matrix, manual pending-vs-zero semantics, rubric normalization, queue, corrections history, pass/fail verdicts, weight/bonus order |
-| **Exams incl. bank, teacher & student reads** (637) | CRUD, publish validation, copy-on-write versioning, compare/rollback, bank + CSV import, results/analytics/export, discovery, scheduling, rules |
-| **Models** (112) | Per-model constraints, relationships, soft delete, state machine |
-| **Idempotency** (11) · **Transactions** (7) · **Audit** (31) | Exactly-once replay, nestable all-or-nothing semantics, append-only enforcement at ORM and trigger level |
+The focused run exercised four modules. The most recent recorded MySQL result predates the session-revocation migration. Verification of the current migration chain on MySQL remains open.
 
-The suite includes regression tests for bugs found during manual QA and for historical-robustness guarantees (rollback/bank-edit/soft-delete invariance, version-pinned reads, N+1 elimination).
+### Test design and coverage
 
----
+Factories construct users, exams, questions, options, attempts and answers. Scenario builders compose those records into complete exam-taking workflows. A shared test case creates the application and a fresh SQLite schema for each case. The concurrency harness uses a barrier to start competing clients against a shared temporary database.
+
+| Area | Examples of assertions |
+| --- | --- |
+| Accounts, roles and sessions | Registration validation, login, refresh, logout, current profile, cross-role refusals, independent logins, session revocation and Redis unavailability. |
+| Assessment lifecycle | Frozen papers, pauses and deadlines, submit retries, personal history and review timing. |
+| Grading | Multi-select penalties, weights, bonus denominators, pass/fail thresholds, rubric normalization, pending work and corrections. |
+| Authoring and reporting | Publish validation, version comparison and rollback, scheduling, bank attachment and CSV import, teacher analytics, grade export and student discovery. |
+| Storage and integrity | Model constraints, historical references, state transitions, transaction rollback and append-only audit records. |
+| Database migrations | Upgrade to the Alembic head, MySQL-specific types and triggers, and downgrade/upgrade checks using a disposable schema. |
+
+Regression cases preserve behavior discovered during manual QA, including reads after a rollback, a bank edit or a question deletion. Query-sensitive reporting checks also cover batch loading. Application tests that build tables from the models cannot identify drift in the migration chain.
 
 ## AI-first direction
 
-**Current AI implementation: none.** There is no LLM integration, no agent framework, no retrieval, no embeddings, no AI grading — and no `agents/` module. Phase 2 was deliberately AI-free: it exists to build the assessment engine, the reliability layer, and clean structured data that future AI can safely operate on.
+The assessment engine currently uses deterministic scoring and teacher judgment. Model inference, embeddings, retrieval and agent orchestration are future work.
 
-What *does* exist today is an **AI-ready design** — architectural choices made so AI can plug in without rework:
+### Foundations already in the assessment engine
 
-- **Grader-agnostic evaluations.** `AnswerEvaluation.mechanism` is `"manual"` today and reserves `"ai"` for a future grading agent; the persisted result shape is identical either way.
-- **Rubrics as grading contracts.** A rubric defines *how a question should be evaluated* independent of who (or what) evaluates. An AI grading agent can consume the same contract a teacher uses today.
-- **Question taxonomy and attempt history.** Difficulty levels, Bloom levels, topics, frozen papers, and per-question awards give future models grounded features instead of raw text.
-- **An audit log built for explainability.** Every future AI decision is expected to record its reasoning — the append-only audit infrastructure exists to support that.
+- **Evaluation contracts.** Rubrics define criteria and maxima, and evaluations record the grading mechanism. Manual grading uses this representation today. A future model suggestion could be compared to teacher judgments on the same criteria before it is allowed to affect a grade.
+- **Grounding in an actual assessment.** Version IDs, frozen papers, response history and criterion snapshots identify the evidence behind a result. Taxonomy in the teacher’s bank supplies possible concept labels. Bank labels can change or be absent on historical papers, so topic mastery still requires validated concept mapping.
+- **Authority and provenance.** Role checks, ownership, review policies, audit entries and grade-correction history give future workflows boundaries to respect. Model, prompt, source attribution and evaluation traces would need their own implementation.
 
-Planned AI stages (Phase 3, not built):
+### Planned AI stages
 
-- **3.1 AI-assisted assessment authoring** — question generation from source material, difficulty estimation, quality checks (teacher-in-the-loop; nothing auto-publishes).
-- **3.2 Intelligent evaluation** — AI-assisted essay/coding grading against rubrics, confidence scores, a judge-critic pattern with human approval below a confidence threshold.
-- **3.3 Personalized learning** — a per-student knowledge model fed by attempt history, driving weak-concept detection and personalized practice.
-- **3.4 Agent platform** — multiple purpose-built agents (Exam Reviewer, Learning Coach, Teacher Assistant, Analytics Agent) with defined tools and memory, rather than a general-purpose chatbot.
-- **3.5 AI engineering** — prompt versioning, evaluation pipelines, groundedness/hallucination detection, latency and cost tracking, and human-approval workflows.
-
-The architecture intentionally sequences this: the data model (attempts, grades, rubrics, audit) is being built *before* the AI, so the AI layer stands on clean, trustworthy data.
-
----
+| Stage | Product direction | Evidence needed |
+| --- | --- | --- |
+| 3.1 · Assessment authoring | Retrieve attributable passages from approved educational materials, draft questions and check difficulty and answerability. Teachers could review drafts within the existing publishing workflow. | Check retrieval relevance, source attribution, question quality and publication authority. |
+| 3.2 · Intelligent evaluation | Explore rubric-based feedback on essays or code. A second reviewer model or a confidence signal are candidates for identifying suggestions that need human review. | Compare suggestions to human judgments. Any impact on an official grade requires explicit authorization. |
+| 3.3 · Personalized learning | Relate response evidence to concepts, recommend focused practice and offer reassessment on the same learning objective. | Trace each proposed gap to responses and define how a later attempt measures change. |
+| 3.4 · Agent workflows | Candidate roles include exam reviewer, teacher assistant, learning coach and analytics assistant. Orchestration is conditional on a use case that benefits from it. | Define permitted tools, data access, memory, oversight and failure handling for each role. |
+| 3.5 · AI engineering | Version prompts and model choices, evaluate groundedness and quality, track latency and cost, and exercise approval and failure paths. | Apply these checks from the first model experiment. Availability and automation decisions depend on measured outcomes. |
 
 ## Production and infrastructure
 
-**What exists today:**
+**Implemented infrastructure.** Development, testing and production configurations are separate. Production startup validates required database and Redis configuration and rejects weak secrets. MySQL is the relational target. SQLite provides disposable application-test databases. Redis handles token and session revocation. Alembic manages a migration graph with a single current head. A cleanup command handles expired idempotency records, and `/health` reports process liveness.
 
-- Environment-based configuration (`development` / `testing` / `production`) loaded from `.env`, with production refusing to boot on placeholder secrets.
-- MySQL for development (PyMySQL driver); in-memory SQLite for tests.
-- Versioned Alembic migrations (linear chain, single head) with a MySQL-only verification module.
-- A `/health` liveness endpoint.
-- A CLI command for idempotency-key cleanup.
-
-**Deliberately not yet integrated** (planned, not present in the codebase):
-
-- No containerization (Docker / Docker Compose).
-- No CI/CD pipeline (GitHub Actions) and no deployment to any cloud (AWS, Kubernetes, etc.).
-- No background job queue (Redis / Celery) — expiry is handled lazily by design.
-- No object storage, search engine, caching layer, or metrics/observability stack.
-
-This is a **backend engineering project in active development**; production hardening (containerization, CI/CD, monitoring, backups) is an explicit upcoming stage of the roadmap rather than a present capability. No part of this README should be read as claiming production readiness.
-
----
+**Planned operations.** A background worker and broker for educational jobs, containerized delivery, CI/CD, staging, monitoring, backup and restore verification are roadmap work. The liveness endpoint does not verify dependencies. General caching, global search and object storage are open or deferred. The implemented bank search uses SQL within a teacher’s collection. A production deployment has not been verified.
 
 ## Technology stack
 
-Only technologies actually present in the codebase:
+Technologies used by the assessment backend and its verification environments:
 
 | Layer | Technology |
 |-------|------------|
@@ -452,57 +415,67 @@ Only technologies actually present in the codebase:
 | Password hashing | Werkzeug |
 | Email validation | `email-validator` |
 | Database (dev) | MySQL (PyMySQL) |
-| Database (tests) | SQLite in-memory |
+| Session revocation | Redis with the Python Redis client |
+| Database (tests) | In-memory SQLite, temporary shared SQLite for concurrency checks, and scratch MySQL for migration verification |
 | Config | `python-dotenv`, environment-based |
 | Testing | `pytest` (unittest-style suites, factories, scenarios, concurrency harness) |
 
----
+Runtime imports and recorded test environments establish these technology choices. Reproducing a full install from the dependency manifest is a pending milestone.
 
 ## Key engineering decisions
 
-The decisions below are the ones that most shape the system — each is documented in the project's engineering handbook and pinned by tests.
-
-1. **Copy-on-write version families.** Published exams are immutable; edits create a new draft version linked through a self-referential `root_exam_id`. This gives free, consistent "exam version X" snapshots — attempts stay frozen to the version they started, grades stay reproducible, and the old version stays live while a new one is drafted.
-2. **Assessment config vs. attempt telemetry.** What an exam *allows* (duration, deadline, pause policy, availability) lives on `Exam`; what an attempt *actually did* (started, real submitted time, paused time) lives on `Attempt`. `submitted_at` is always the real finalization timestamp. This split keeps rules changeable without corrupting historical records.
-3. **A state machine enforced at the ORM level.** `StateMachineMixin` validates every status assignment via SQLAlchemy `@validates` — illegal transitions fail regardless of code path. Combined with an idempotent submit route and an in-transaction status re-check, double submission is provably impossible.
-4. **Lazy expiration over a scheduler.** No background worker is needed to enforce time limits: any read/write path checks expiry and atomically finalizes+grades expired attempts. Simpler to deploy, and correct for the current single-service topology.
-5. **A grading engine with a strategy registry.** Question types are pluggable behind a shared verdict contract, and the coordinator owns all scoring rules. Adding a question type means adding a strategy — not editing an `if/elif` chain.
-6. **N+1-free grading by construction.** The coordinator batch-loads options and selections into a `GradingContext`; strategies cannot query the database. Grading a large attempt runs in a small, fixed number of queries.
-7. **Explicit scoring semantics.** Weight, bonus, and multi-select penalty each have a documented order of operations and invariants (bonus contribution ≥ 0, percentage not capped, penalty floored at 0). Ambiguity here silently corrupts scores, so every rule is pinned by tests.
-8. **"Pending is not zero."** An unanswered-review manual grade is represented as `NULL`, never as a numeric 0, and the attempt stays `SUBMITTED` until every manual evaluation is graded. A student is never shown a wrong intermediate score.
-9. **Grader-agnostic evaluations with snapshot history.** Evaluations carry a `mechanism` (manual today, AI reserved) and per-criterion snapshots of the rubric definition — grades remain explainable and reproducible even if rubrics change later.
-10. **Immutable audit log with defense in depth.** ORM-level event guards *and* database triggers prevent tampering, so audit integrity survives raw SQL access.
-11. **Exactly-once semantics via an idempotency layer.** Client keys + a unique DB constraint + 24h response replay make retry-sensitive endpoints (answer submission, attempt submission, manual grading) safe under network retries and double-clicks.
-12. **Modular monolith with a strict layering rule.** Routes are thin, services hold business logic, models define schema. This keeps the codebase navigable and testable as it grows.
-13. **The frozen attempt paper.** Question selection (pools, shuffle) is computed exactly once — inside the transaction that creates the attempt — and persisted as that attempt's paper, which is the source of truth for answering and grading. Resume, re-delivery, and grading all read the same immutable rows, so no code path can hand a student a different paper than the one their answers are graded against.
-14. **An append-only correction trail for grades.** Human grade corrections never rewrite history: each override appends a row (old score, new score, reason, grader, timestamp), while the evaluation remains the authoritative current grade — the same "current state + immutable history" split used for rubric snapshots.
-15. **Teacher/student visibility is explicitly separated.** Shared domain logic, separate authorization paths: teacher reads are owner-scoped, student reads are self-scoped, and the two never share a serializer as a boundary. Exam review policies (`always`/`after_close`/`never`) build on this separation — gating answer-key feedback while the score always stays visible.
-16. **Copy-on-attach question bank.** Bank rows and exam snapshots are different rows by design, so editing the library can never rewrite delivered content, attempt history, or grades. Bulk import reuses the exact single-creation validators per row.
-
----
+| Decision | Consequence and trade-off |
+| --- | --- |
+| 1. Copy-on-write exam families | A revision duplicates questions, options and rubrics into a draft. The extra storage buys a stable assessment version for every attempt and a meaningful comparison between versions. |
+| 2. Separate exam policy from attempt telemetry | The exam defines duration, deadline, availability and pause policy. The attempt records actual start, pauses and finalization. A deadline and the time the system recorded a submission answer different questions. |
+| 3. Enforce state transitions in the model | Services express actions such as publish or submit. The ORM checks transitions wherever application code assigns status. The submit service also checks the attempt state within the transaction. |
+| 4. Evaluate expiry on access | A returning learner cannot extend a limit by disconnecting. Expired attempts finalize on the next applicable interaction, so a timestamped background event at the deadline is unnecessary. |
+| 5. Register a strategy for each objective format | Matching and ordering can interpret different answer structures while using one points policy. A new format also needs input validation, delivery and feedback rules. |
+| 6. Batch scoring inputs | The coordinator loads options and selections together and passes them into the strategies. Analytics and grade export share that scoring logic. This avoids a separate lookup per question in a strategy. |
+| 7. Specify scoring order | Partial credit and any wrong-selection deduction establish the base award. Weight then scales it. Bonus points add to earned credit without raising the regular maximum. |
+| 8. Distinguish pending evaluation from zero | An answered essay in the marking queue cannot count as a failed answer in a class average. An unanswered question can receive zero. |
+| 9. Snapshot rubric evidence | The evaluation stores its mechanism and the criterion definitions used at marking time. Later changes to a rubric do not erase the basis of the earlier judgment. |
+| 10. Enforce append-only audit records at two levels | ORM guards reject application edits and MySQL triggers reject updates and deletes at the database level. Migration tests exercise database behavior that an in-memory model test cannot cover. |
+| 11. Persist retry outcomes | A client key scoped to the user and operation allows completed retries to replay. Tracking reservations and expiring stored responses adds maintenance work but gives clients a way to recover after losing a response. |
+| 12. Keep the assessment domains in a modular monolith | Services remain independently testable while submission, grading and audit writes can share a transaction. Redis has a distinct responsibility and availability dependency for authenticated requests. |
+| 13. Persist each new attempt’s paper | Recording question identities and positions at start costs storage but makes resume, validation and grading agree even when pooling or shuffling is enabled. |
+| 14. Keep corrections alongside current grades | Teachers read the current evaluation directly. A separate append-only record identifies who changed the score, why, when and from what value. |
+| 15. Separate teacher and student result views | The teacher needs the full paper to diagnose performance. The student’s answer-key detail follows the historical version’s release policy. Both views can use the same scoring rules. |
+| 16. Copy bank questions onto exams | A teacher can continue improving the reusable library. Exams preserve the attached content, and bulk import reuses the individual authoring validators for each row. |
 
 ## Current status and roadmap
 
-**Status: core assessment backend complete through Stage 2.5**, verified by 1116 passing tests (0 errors) against real MySQL 8.0.46.
+The assessment backend is complete through Stage 2.5 for the accepted scope. Stage 2.6 is **partially implemented**. The historical stages below describe the application. The forward milestones describe the path from that backend to a usable teacher and independent-student web product.
 
-### Phase 1 — Foundation ✅ Complete
-Authentication, exam/question/option management, publish + versioning, attempts, auto-grading, and the full test suite.
+### Phase 1 — Foundation
 
-### Phase 2 — Production assessment platform ✅ Complete through 2.5
+Completed and historically verified. The first end-to-end workflow covered registration and login, exam and question authoring, publication and version families, student attempts, submission and initial automatic grading.
 
-| Stage | Status |
-|-------|--------|
-| **2.1 Assessment platform** | ✅ Complete — attempt lifecycle, advanced grading (strategies, partial credit, weight/bonus, rubrics, manual queue, grade corrections, pass/fail verdicts), assessment rules, audit log |
-| **2.2 Publishing & version management** | ✅ Complete — lifecycle states, scheduling windows, archiving, version families, comparison, rollback, duplication, templates, activity history |
-| **2.3 Question bank** | ✅ Complete — reusable library with taxonomy and search, eight question types, copy-on-attach snapshots |
-| **2.4 Instructor experience** | ✅ Complete — version-pinned result inspection, live analytics, streamed grade export, bounded bank CSV import |
-| **2.5 Student experience** | ✅ Complete — exam discovery, cross-exam attempt history, review-policy result gating |
-| **2.6 Platform services** | ⬜ Not started — background jobs, storage/caching/search, security hardening |
-| **2.7 DevOps & production** | ⬜ Not started — containerization, CI/CD, monitoring, backups |
+### Phase 2 — Assessment platform
 
-### Phase 3 — AI-native learning platform 🔷 Planned
-AI-assisted authoring, intelligent grading with human-in-the-loop, personalized learning, a multi-agent platform, and the AI engineering layer (prompt versioning, evaluation, observability). See [AI-first direction](#ai-first-direction) for detail. No Phase 3 code exists yet.
+| Stage | Delivered scope or next work |
+| --- | --- |
+| Engineering prerequisites · complete | Role checks, model state machines, idempotency records, transaction boundaries, concurrent-request testing and append-only audit events. |
+| 2.1 · Assessment engine · complete | Attempt lifecycle and timing, configurable access and delivery rules, partial credit, weights and bonus, rubrics, manual grading, grade corrections and pass/fail results. |
+| 2.2 · Publication and version management · complete | Publication windows, archive, duplication and templates, plus version comparison, rollback and activity history. |
+| 2.3 · Question bank and formats · complete for accepted scope | Teacher-owned library, taxonomy, search, copy-on-attach and expanded question types. Seven formats support answer submission. File-upload answers remain deferred. |
+| 2.4 · Instructor experience · complete | Version-specific result inspection, performance analytics, streamed CSV grade export and bounded bank CSV import with row-level outcomes. |
+| 2.5 · Student experience · complete | Published-exam discovery, personal history across exams and feedback gating by version. |
+| 2.6 · Platform services · partial | Session-scoped Redis revocation is implemented. Background workers, further security review and rate limiting are planned. General caching, global search and object storage remain open. |
+| 2.7 · Operations · planned | Containerized services and delivery automation, dependency health and monitoring, backups and tested recovery. |
 
----
+### Phase 3 — Educational AI
 
-*Assess → Understand → Improve → Measure Again → Repeat.*
+The five planned stages cover authoring, evaluation, personalized learning, conditional agent orchestration and AI engineering. Their proposed workflows and verification criteria are described under [AI direction](#ai-first-direction).
+
+### Forward milestones
+
+| Milestone | Status and completion evidence |
+| --- | --- |
+| A · Development foundation | Complete. Product boundaries, the roadmap and the specification and acceptance workflow are established. |
+| B · Reproducible baseline | Next. Reproduce setup in a clean environment, then record the full application result and the actual migration chain result on scratch MySQL separately. |
+| C · Background processing | Planned. Exercise an independently running Celery worker, then a bounded educational job with observable status, retries and recovery. |
+| D · Educational AI | Planned. Evaluate a bounded model interaction, retrieve attributable material, generate grounded questions, evaluate feedback and test concept-gap evidence and reassessment. Additional automation depends on validated quality and explicit authority. |
+| E · Web workflows | Planned. Connect a Vue and TypeScript client to the API, then verify an accessible teacher journey and an independent learner journey with appropriate ownership controls. |
+| F · Operational readiness | Planned. Deploy identified revisions to staging, exercise monitoring and failure detection, and restore a usable workflow from backup. |
+| G · Pilot and release decision | Planned. Observe both workflows with teachers and learners, assess AI quality, usability and learning evidence, and use those results to decide public availability. |
